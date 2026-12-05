@@ -2,6 +2,13 @@
 
 版本记录区分实际交付与历史回填；未完成验证的工作不作为发布完成的证据。
 
+## [2.163.0] — 2026-12-05
+
+- 补全 chiliarch 原生收发与协议闭环：主助手新增 `chiliarch_status`、`chiliarch_history`（按配对 `scope` 分页与字节续读 `incoming` / `outgoing` / `requests` / `tasks`）、`chiliarch_send`（`agent.message` / `collaboration.message`）与 `chiliarch_request`（`agent.request`），并由持久出站账本与 `request.resolved` / `native.response` 同步状态。
+- 改造 chiliarch 入站为只通知 AI、不主动打扰用户：全部入站信封不再无条件写入面向用户的 `notification` 或触发桌面弹窗，而是通过内部 `chiliarch.received` 事件在主任务空闲后唤醒 AI 评估；无需汇报主人时由 AI 以空文本静默结束（标记 `silent=true`，不外发渠道、不在主对话渲染），仅在需要决策或有重要结论时再转告主人。
+- 后台回复对端新增独立 `auto_reply` 开关（默认关闭）与 `ask/auto/yolo` 双重门控：关闭时后台 `chiliarch_send` 强制走 `ask`；开启后遵守主会话当前权限模式（尊重 `ask`，`auto` 由独立审查判断，`yolo` 放行），网页设置页同步提供“消息唤醒 AI”与“后台自动回复对端”控制开关。
+- Linux 用户服务不再设置 `NoNewPrivileges=true`，提示词明确仅在主人要求时提权；审批通知支持经 `approval_notices` 向多渠道（含 QQ 与微信私聊）同步发送。
+
 ## [2.162.0] — 2026-11-21
 
 - Anthropic Messages 在每个模型角色中提供自动提示词缓存和自适应思考开关，两项默认开启。缓存使用官方的顶层 `cache_control`，自适应思考按 Claude 模型能力启用。OpenAI Chat 和 Responses 沿用服务端缓存，读取用量中的缓存命中 token 数。
