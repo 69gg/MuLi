@@ -1332,50 +1332,69 @@ class ChannelManager:
 
             events = self.store.events(after, limit=100)
             for event in events:
-                if event["type"] == "approval.requested" and "approval_notice" in event["data"]:
+                if event["type"] == "approval.requested" and (
+                    "approval_notice" in event["data"] or "approval_notices" in event["data"]
+                ):
                     try:
                         data = event["data"]
-                        notice = ApprovalNotice.load(data["approval_notice"])
-                        if (
-                            data.get("id") != notice.approval_id
-                            or data.get("session_id") != notice.session_id
-                            or data.get("run_id") != notice.run_id
-                            or event["session_id"] != notice.session_id
-                            or not all(
-                                isinstance(data.get(key), str) and data[key]
-                                for key in ("tool", "risk")
-                            )
+                        raw_notices = data.get("approval_notices")
+                        if raw_notices is None:
+                            raw_notices = [data["approval_notice"]]
+                        if not isinstance(raw_notices, list) or not raw_notices:
+                            raise ValueError("审批通知列表无效")
+                        notices = [ApprovalNotice.load(item) for item in raw_notices]
+                        if not all(
+                            data.get("id") == notice.approval_id
+                            and data.get("session_id") == notice.session_id
+                            and data.get("run_id") == notice.run_id
+                            and event["session_id"] == notice.session_id
+                            for notice in notices
+                        ) or not all(
+                            isinstance(data.get(key), str) and data[key]
+                            for key in ("tool", "risk")
                         ):
                             raise ValueError("审批通知与原请求不一致")
-                        route = notice.reply_origin.delivery_routes()[0]
-                        name = route["name"]
-                        text = (
-                            f"有工具调用等待主人批准：\n{notice.approval_id}\n"
-                            f"工具：{data['tool']}；风险：{data['risk']}\n"
-                            f"会话：{notice.session_id}\n运行：{notice.run_id}\n"
-                            f"详情：/审批 {notice.approval_id}\n"
-                            f"批准：/批准 {notice.approval_id}\n拒绝：/拒绝 {notice.approval_id}\n"
-                            "批准仅登记决定，不表示操作已执行或成功。"
-                        )
-                        limit = min(
-                            self.config.profile(name).max_message_chars,
-                            4096
-                            if name == "telegram"
-                            else self.config.profile(name).max_message_chars,
-                        )
-                        if len(text) > limit:
-                            raise ChannelError("完整审批通知超过原渠道单条文本预算，保留在 Web")
-                        text.encode("utf-8")
-                        await self.enqueue(
-                            name,
-                            route["target"],
-                            text,
-                            event_id="approval-notice:" + notice.approval_id,
-                            route=route,
-                            automatic=True,
-                            attention_routing=FrozenRouting.bound(notice.reply_origin).dump(),
-                            approval_notice=notice,
-                        )
+                        sent: set[tuple[str, str]] = set()
+                        for notice in notices:
+                            route = notice.reply_origin.delivery_routes()[0]
+                            name = route["name"]
+                            destination = (name, route["target"])
+                            if destination in sent:
+                                continue
+                            sent.add(destination)
+                            text = (
+                                f"有工具调用等待主人批准：\n{notice.approval_id}\n"
+                                f"工具：{data['tool']}；风险：{data['risk']}\n"
+                                f"会话：{notice.session_id}\n运行：{notice.run_id}\n"
+                                f"详情：/审批 {notice.approval_id}\n"
+                                f"批准：/批准 {notice.approval_id}\n拒绝：/拒绝 {notice.approval_id}\n"
+                                "批准仅登记决定，不表示操作已执行或成功。"
+                            )
+                            limit = min(
+                                self.config.profile(name).max_message_chars,
+                                4096
+                                if name == "telegram"
+                                else self.config.profile(name).max_message_chars,
+                            )
+                            if len(text) > limit:
+                                raise ChannelError(
+                                    "完整审批通知超过原渠道单条文本预算，保留在 Web"
+                                )
+                            text.encode("utf-8")
+                            await self.enqueue(
+                                name,
+                                route["target"],
+                                text,
+                                event_id=(
+                                    f"approval-notice:{notice.approval_id}:{name}:{route['target']}"
+                                ),
+                                route=route,
+                                automatic=True,
+                                attention_routing=FrozenRouting.bound(
+                                    notice.reply_origin
+                                ).dump(),
+                                approval_notice=notice,
+                            )
                     except ChannelError as error:
                         if error.retryable:
                             # Persist first; retain this event while the existing queue drains.

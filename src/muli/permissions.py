@@ -65,7 +65,7 @@ class ApprovalNotice:
             origin.kind != "channel"
             or origin.dump() != value["reply_origin"]
             or len(routes) != 1
-            or routes[0].get("name") not in {"onebot", "telegram"}
+            or routes[0].get("name") not in {"onebot", "telegram", "qq", "weixin"}
             or routes[0].get("kind") != "private"
             or routes[0].get("sender_id") != routes[0].get("target")
         ):
@@ -91,6 +91,19 @@ class Permissions:
         self.review_with_source = review_with_source
         self.pending: dict[str, asyncio.Future[bool]] = {}
         self._waiting: dict[tuple[str, str], set[str]] = {}
+        self._approval_origins: dict[tuple[str, str], list[ReplyOrigin]] = {}
+
+    def set_approval_origins(
+        self, session_id: str, run_id: str, origins: list[ReplyOrigin]
+    ) -> None:
+        """Route the next approval in this run to additional owner chats."""
+        self._approval_origins[(session_id, run_id)] = list(origins)
+
+    def take_approval_origins(self, session_id: str, run_id: str) -> list[ReplyOrigin]:
+        return self._approval_origins.pop((session_id, run_id), [])
+
+    def clear_approval_origins(self, session_id: str, run_id: str) -> None:
+        self._approval_origins.pop((session_id, run_id), None)
 
     async def check(
         self,
@@ -147,15 +160,25 @@ class Permissions:
         self._waiting.setdefault(owner, set()).add(approval["id"])
         try:
             requested = dict(approval)
-            if reply_origin is not None:
+            notices: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            origins = ([reply_origin] if reply_origin is not None else []) + (
+                self.take_approval_origins(session_id, run_id)
+            )
+            for origin in origins:
                 try:
                     notice = ApprovalNotice.load(
-                        ApprovalNotice(approval["id"], session_id, run_id, reply_origin).dump()
+                        ApprovalNotice(approval["id"], session_id, run_id, origin).dump()
                     )
                 except ValueError:
-                    pass  # Other origins retain the existing local approval.
-                else:
-                    requested["approval_notice"] = notice.dump()
+                    continue  # Other origins retain the existing local approval.
+                if notice.reply_origin.route_json in seen:
+                    continue
+                seen.add(notice.reply_origin.route_json)
+                notices.append(notice.dump())
+            if notices:
+                requested["approval_notice"] = notices[0]
+                requested["approval_notices"] = notices
             self.store.event(
                 "approval.requested", requested, session_id, objects=[("approval", approval)]
             )

@@ -200,7 +200,6 @@ Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
 UMask=0077
-NoNewPrivileges=true
 TasksMax=64
 Environment=PYTHONUNBUFFERED=1
 
