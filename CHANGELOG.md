@@ -2,6 +2,12 @@
 
 版本记录区分实际交付与历史回填；未完成验证的工作不作为发布完成的证据。
 
+## [2.163.1] — 2026-12-05
+
+- 修复 chiliarch 出站消息信封协议不匹配：按 chiliarch 1.0 协议将 `chiliarch_send` 联系总管统一为 `agent.contact`（支持可选 `task_id` 元数据），发往同伴或频道统一经由 `agent.request`（`operation="send_peer_message"`）构造并对齐 `recipient_agent_id`、`channel_id`、`task_id`、`recipient_task_id`、`reply_to` 与 `wake` 字段，同步写入 `chiliarch_request` 账本跟踪 `request.resolved` 结果，并为 `chiliarch_send` 隔离幂等命名空间。
+- 修复 `IntegrationManager._sender()` 将单条 4xx 当作全局致命错误的缺陷：区分 `401`/吊销凭据（`ChiliarchAuthError`，停机并保留 outbox）与单条消息级拒绝（`403`/`404`/`409`/`410`/`413`/`422` 或损坏记录）；单条拒绝时从 `chiliarch_outbox` 移除并标记 `chiliarch_outbound` / `chiliarch_request` 为 `error`，不阻塞 `_worker()` 也不停止 SSE 连接，继续发送后续合法出站消息。
+- 修复入站协作消息唤醒上下文提取字段：对齐 chiliarch `CollaborationMessagePayload` 读取 `sender_agent_id`（兼容旧 `from_agent_id`）及 `message_id`、`channel_id`、`source_task_id`、`reply_to`。
+
 ## [2.163.0] — 2026-12-05
 
 - 补全 chiliarch 原生收发与协议闭环：主助手新增 `chiliarch_status`、`chiliarch_history`（按配对 `scope` 分页与字节续读 `incoming` / `outgoing` / `requests` / `tasks`）、`chiliarch_send`（`agent.message` / `collaboration.message`）与 `chiliarch_request`（`agent.request`），并由持久出站账本与 `request.resolved` / `native.response` 同步状态。
