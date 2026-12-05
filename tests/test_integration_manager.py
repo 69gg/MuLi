@@ -12,6 +12,7 @@ import pytest
 from muli.config import ConfigFile
 from muli.events import EventBus
 from muli.integrations.chiliarch import (
+    ChiliarchAuthError,
     ChiliarchBridge,
     ChiliarchConfig,
     ChiliarchProtocolError,
@@ -421,14 +422,19 @@ def test_send_request_resolved_and_bounded_history_lifecycle(tmp_path: Path) -> 
             ModelTurn(
                 tool_calls=[
                     ToolCall(
+                        "call-contact",
+                        "chiliarch_send",
+                        '{"message":"向总管同步进展","idempotency_key":"contact-1"}',
+                    ),
+                    ToolCall(
                         "call-send",
                         "chiliarch_send",
-                        '{"message":"你好 udf","message_type":"collaboration.message","recipient":"udf","idempotency_key":"msg-1"}',
+                        '{"message":"你好 udf","recipient":"udf","reply_to":"peer-0","idempotency_key":"msg-1"}',
                     ),
                     ToolCall(
                         "call-send-dup",
                         "chiliarch_send",
-                        '{"message":"你好 udf","message_type":"collaboration.message","recipient":"udf","idempotency_key":"msg-1"}',
+                        '{"message":"你好 udf","recipient":"udf","reply_to":"peer-0","idempotency_key":"msg-1"}',
                     ),
                     ToolCall(
                         "call-req",
@@ -462,20 +468,27 @@ def test_send_request_resolved_and_bounded_history_lifecycle(tmp_path: Path) -> 
         runtime.add_tool_provider(manager.tools)
         await manager.start()
         try:
-            # First run sends two tools (deduplicated) + one request
-            result = await runtime.submit("和 udf 打个招呼并查询在线成员", mode="yolo")
+            # First run sends contact + peer message (deduplicated) + one request
+            result = await runtime.submit("向总管汇报并和 udf 打招呼并查询在线成员", mode="yolo")
             await runtime.wait(result["run_id"])
             bridge = cast(FakeBridge, manager.bridge)
-            await until(lambda: manager.status()["outbox"] == 0 and len(bridge.sent) == 2)
-            assert [env.type for env in bridge.sent] == ["collaboration.message", "agent.request"]
-            assert bridge.sent[0].payload["to_agent_id"] == "udf"
-            assert bridge.sent[1].payload["request_id"] == "req-1"
+            await until(lambda: manager.status()["outbox"] == 0 and len(bridge.sent) == 3)
+            assert [env.type for env in bridge.sent] == [
+                "agent.contact",
+                "agent.request",
+                "agent.request",
+            ]
+            assert bridge.sent[0].payload == {"message": "向总管同步进展", "metadata": {}}
+            assert bridge.sent[1].payload["operation"] == "send_peer_message"
+            assert bridge.sent[1].payload["arguments"]["recipient_agent_id"] == "udf"
+            assert bridge.sent[1].payload["arguments"]["reply_to"] == "peer-0"
+            assert bridge.sent[2].payload["request_id"] == "req-1"
 
             # Incoming request.resolved updates chiliarch_request without user notification
             await manager._receive(
                 Envelope(
                     type="request.resolved",
-                    correlation_id=bridge.sent[1].id,
+                    correlation_id=bridge.sent[2].id,
                     payload={
                         "request_id": "req-1",
                         "status": "approved",
@@ -483,10 +496,26 @@ def test_send_request_resolved_and_bounded_history_lifecycle(tmp_path: Path) -> 
                     },
                 )
             )
+            peer_req_id = bridge.sent[1].payload["request_id"]
+            await manager._receive(
+                Envelope(
+                    type="request.resolved",
+                    correlation_id=bridge.sent[1].id,
+                    payload={
+                        "request_id": peer_req_id,
+                        "status": "approved",
+                        "result": {"status": "queued"},
+                    },
+                )
+            )
             assert len(runtime.store.list("notification")) == 0
             req_record = runtime.store.get("chiliarch_request", f"{manager._scope}:req-1")
             assert req_record is not None and req_record["state"] == "approved"
             assert req_record["result"] == {"agents": ["udf"]}
+            peer_req_record = runtime.store.get(
+                "chiliarch_request", f"{manager._scope}:{peer_req_id}"
+            )
+            assert peer_req_record is not None and peer_req_record["state"] == "approved"
 
             # Inspect history directly via tool handler under main session fence
             with ExitStack():
@@ -561,3 +590,154 @@ def test_chiliarch_history_bounded_read_and_scope_isolation(tmp_path: Path) -> N
     finally:
         asyncio.run(manager.close())
         runtime.store.close()
+
+
+def test_sender_isolates_4xx_protocol_errors_without_killing_bridge(tmp_path: Path) -> None:
+    class RejectingBridge(FakeBridge):
+        async def send(self, envelope: Envelope) -> DeliveryReceipt:
+            self.sent.append(envelope)
+            if envelope.id == "bad-422":
+                raise ChiliarchProtocolError("chiliarch 请求被拒绝（HTTP 422）", status_code=422)
+            if envelope.id == "bad-403":
+                raise ChiliarchProtocolError("chiliarch 请求被拒绝（HTTP 403）", status_code=403)
+            return DeliveryReceipt(Envelope(type="ack", payload={"message_id": envelope.id}), False)
+
+    async def scenario() -> None:
+        runtime = FakeRuntime(tmp_path)
+        manager = IntegrationManager(cast("Runtime", runtime), bridge_factory=RejectingBridge)
+        bad_422 = Envelope(id="bad-422", type="agent.contact", payload={"message": "坏消息"})
+        bad_403 = Envelope(
+            id="bad-403",
+            type="agent.request",
+            payload={
+                "request_id": "req-bad-403",
+                "operation": "send_peer_message",
+                "arguments": {"message": "无权"},
+                "message": "",
+                "metadata": {},
+            },
+        )
+        good_msg = Envelope(id="good-1", type="agent.contact", payload={"message": "正常消息"})
+        corrupt_id = "corrupt-1"
+        with runtime.store.db:
+            for item in (bad_422, bad_403):
+                manager._put(
+                    runtime.store.db,
+                    "chiliarch_outbound",
+                    {
+                        "id": item.id,
+                        "envelope_id": item.id,
+                        "type": item.type,
+                        "state": "queued",
+                    },
+                )
+                manager._enqueue(runtime.store.db, item)
+            manager._put(
+                runtime.store.db,
+                "chiliarch_request",
+                {
+                    "id": "req-bad-403",
+                    "operation": "send_peer_message",
+                    "state": "queued",
+                    "envelope_id": "bad-403",
+                },
+            )
+            manager._put(
+                runtime.store.db,
+                "chiliarch_outbound",
+                {
+                    "id": corrupt_id,
+                    "envelope_id": corrupt_id,
+                    "type": "agent.contact",
+                    "state": "queued",
+                },
+            )
+            manager._put(
+                runtime.store.db,
+                "chiliarch_outbox",
+                {"id": corrupt_id, "envelope": {"broken": True}},
+            )
+            manager._put(
+                runtime.store.db,
+                "chiliarch_outbound",
+                {
+                    "id": good_msg.id,
+                    "envelope_id": good_msg.id,
+                    "type": good_msg.type,
+                    "state": "queued",
+                },
+            )
+            manager._enqueue(runtime.store.db, good_msg)
+
+        await manager.start()
+        try:
+            await until(lambda: manager.status()["outbox"] == 0)
+            bridge = cast(RejectingBridge, manager.bridge)
+            assert [env.id for env in bridge.sent] == ["bad-422", "bad-403", "good-1"]
+            assert manager.status()["connected"] is True
+            assert manager.last_error is None
+            assert bridge.status == "connected"
+
+            out_422 = runtime.store.get("chiliarch_outbound", f"{manager._scope}:bad-422")
+            out_403 = runtime.store.get("chiliarch_outbound", f"{manager._scope}:bad-403")
+            out_corrupt = runtime.store.get("chiliarch_outbound", f"{manager._scope}:{corrupt_id}")
+            out_good = runtime.store.get("chiliarch_outbound", f"{manager._scope}:good-1")
+            req_403 = runtime.store.get("chiliarch_request", f"{manager._scope}:req-bad-403")
+            assert out_422 is not None and out_422["state"] == "error"
+            assert "422" in str(out_422["error"])
+            assert out_403 is not None and out_403["state"] == "error"
+            assert req_403 is not None and req_403["state"] == "error"
+            assert out_corrupt is not None and out_corrupt["state"] == "error"
+            assert out_good is not None and out_good["state"] == "sent"
+
+            # Sender and worker keep working for subsequent tasks and messages
+            await manager._receive(dispatch("task-after-4xx"))
+            await until(
+                lambda: (
+                    manager._task("task-after-4xx") is not None
+                    and manager._task("task-after-4xx")["state"] == "completed"  # type: ignore[index]
+                    and manager.status()["outbox"] == 0
+                )
+            )
+            assert any(
+                env.type == "task.status" and env.payload.get("status") == "completed"
+                for env in bridge.sent
+            )
+        finally:
+            await manager.close()
+            runtime.store.close()
+
+    asyncio.run(scenario())
+
+
+def test_sender_stops_bridge_on_401_auth_error_and_retains_outbox(tmp_path: Path) -> None:
+    class AuthFailBridge(FakeBridge):
+        async def send(self, envelope: Envelope) -> DeliveryReceipt:
+            self.sent.append(envelope)
+            raise ChiliarchAuthError("chiliarch 凭据无效或已吊销（HTTP 401）", status_code=401)
+
+    async def scenario() -> None:
+        runtime = FakeRuntime(tmp_path)
+        manager = IntegrationManager(cast("Runtime", runtime), bridge_factory=AuthFailBridge)
+        msg = Envelope(id="auth-1", type="agent.contact", payload={"message": "等待重配对"})
+        with runtime.store.db:
+            manager._put(
+                runtime.store.db,
+                "chiliarch_outbound",
+                {"id": msg.id, "envelope_id": msg.id, "type": msg.type, "state": "queued"},
+            )
+            manager._enqueue(runtime.store.db, msg)
+        await manager.start()
+        try:
+            await until(lambda: manager.last_error is not None)
+            bridge = cast(AuthFailBridge, manager.bridge)
+            await until(lambda: bridge.status == "stopped")
+            assert manager.status()["outbox"] == 1
+            out = runtime.store.get("chiliarch_outbound", f"{manager._scope}:auth-1")
+            assert out is not None and out["state"] == "error"
+            assert "401" in str(out["error"])
+        finally:
+            await manager.close()
+            runtime.store.close()
+
+    asyncio.run(scenario())

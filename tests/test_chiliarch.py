@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from muli.integrations.chiliarch import (
+    ChiliarchAuthError,
     ChiliarchBridge,
     ChiliarchConfig,
     ChiliarchProtocolError,
@@ -400,27 +401,53 @@ def test_envelope_rejects_unknown_protocol_and_naive_time() -> None:
 
 
 def test_outbound_envelope_builders_validate_and_bound_payloads() -> None:
-    agent_msg = build_message_envelope(
-        "你好 udf", correlation_id="in-1", metadata={"topic": "sync"}
+    contact_msg = build_message_envelope(
+        "你好总管",
+        correlation_id="in-1",
+        task_id="task-1",
+        metadata={"topic": "sync"},
     )
-    assert agent_msg.type == "agent.message"
-    assert agent_msg.correlation_id == "in-1"
-    assert agent_msg.payload == {"message": "你好 udf", "metadata": {"topic": "sync"}}
+    assert contact_msg.type == "agent.contact"
+    assert contact_msg.correlation_id == "in-1"
+    assert contact_msg.payload == {
+        "message": "你好总管",
+        "metadata": {"topic": "sync", "task_id": "task-1"},
+    }
 
-    collab_msg = build_message_envelope(
+    peer_msg = build_message_envelope(
         "收到",
-        message_type="collaboration.message",
         recipient="udf",
         task_id="task-9",
-        channel="dev",
+        recipient_task_id="task-10",
+        reply_to="peer-msg-0",
         wake=True,
+        request_id="req-peer-1",
     )
-    assert collab_msg.type == "collaboration.message"
-    assert collab_msg.payload["to_agent_id"] == "udf"
-    assert collab_msg.payload["task_id"] == "task-9"
-    assert collab_msg.payload["channel"] == "dev"
-    assert collab_msg.payload["wake"] is True
-    assert isinstance(collab_msg.payload["message_id"], str) and collab_msg.payload["message_id"]
+    assert peer_msg.type == "agent.request"
+    assert peer_msg.payload["request_id"] == "req-peer-1"
+    assert peer_msg.payload["operation"] == "send_peer_message"
+    assert peer_msg.payload["arguments"] == {
+        "message": "收到",
+        "recipient_agent_id": "udf",
+        "channel_id": None,
+        "task_id": "task-9",
+        "recipient_task_id": "task-10",
+        "reply_to": "peer-msg-0",
+        "wake": True,
+    }
+    assert peer_msg.payload["metadata"] == {"task_id": "task-9"}
+
+    channel_msg = build_message_envelope(
+        "同步频道消息",
+        message_type="peer",
+        channel="dev",
+        reply_to="peer-msg-1",
+    )
+    assert channel_msg.type == "agent.request"
+    assert channel_msg.payload["operation"] == "send_peer_message"
+    assert channel_msg.payload["arguments"]["channel_id"] == "dev"
+    assert channel_msg.payload["arguments"]["recipient_agent_id"] is None
+    assert channel_msg.payload["arguments"]["reply_to"] == "peer-msg-1"
 
     request_env = build_request_envelope(
         "list_agents",
@@ -435,5 +462,25 @@ def test_outbound_envelope_builders_validate_and_bound_payloads() -> None:
 
     with pytest.raises(ValueError, match="不能为空"):
         build_message_envelope("   ")
+    with pytest.raises(ValueError, match="二选一"):
+        build_message_envelope("冲突", recipient="udf", channel="dev")
+    with pytest.raises(ValueError, match="wake=true"):
+        build_message_envelope("频道不能唤醒", channel="dev", wake=True)
+    with pytest.raises(ValueError, match="不支持同伴或频道参数"):
+        build_message_envelope("总管", message_type="agent.contact", recipient="udf")
     with pytest.raises(ChiliarchProtocolError, match="max_message_bytes"):
         build_message_envelope("x" * 2048, max_message_bytes=1024)
+
+
+def test_bridge_distinguishes_401_auth_error_from_other_4xx_protocol_errors() -> None:
+    resp_401 = httpx.Response(401, request=httpx.Request("POST", "https://chiliarch.example"))
+    with pytest.raises(ChiliarchAuthError) as auth_exc:
+        ChiliarchBridge._check(resp_401)
+    assert auth_exc.value.status_code == 401
+
+    for code in (403, 422):
+        resp = httpx.Response(code, request=httpx.Request("POST", "https://chiliarch.example"))
+        with pytest.raises(ChiliarchProtocolError) as proto_exc:
+            ChiliarchBridge._check(resp)
+        assert not isinstance(proto_exc.value, ChiliarchAuthError)
+        assert proto_exc.value.status_code == code

@@ -573,7 +573,7 @@ async def test_silent_chiliarch_turn_replies_to_peer_without_notifying_user(
                 ToolCall(
                     "reply-udf",
                     "chiliarch_send",
-                    '{"message":"收到，这边继续处理","message_type":"collaboration.message","recipient":"udf","idempotency_key":"k1"}',
+                    '{"message":"收到，这边继续处理","recipient":"udf","reply_to":"peer-msg-1","idempotency_key":"k1"}',
                 )
             ]
         ),
@@ -590,13 +590,26 @@ async def test_silent_chiliarch_turn_replies_to_peer_without_notifying_user(
         await manager._receive(
             Envelope(
                 type="collaboration.message",
-                payload={"message": "同步一下当前测试进度", "from_agent_id": "udf"},
+                payload={
+                    "message_id": "peer-msg-1",
+                    "sender_agent_id": "udf",
+                    "sender_role": "agent",
+                    "recipient_agent_id": "agent-1",
+                    "message": "同步一下当前测试进度",
+                    "sequence": 1,
+                },
             )
         )
         await eventually(lambda: len(seen) == 2 and not runtime.tasks)
+        assert "sender_agent_id=udf" in seen[0][-1].content
+        assert "message_id=peer-msg-1" in seen[0][-1].content
         bridge = cast(FakeBridge, manager.bridge)
         await eventually(lambda: len(bridge.sent) == 1)
-        assert bridge.sent[0].payload["message"] == "收到，这边继续处理"
+        assert bridge.sent[0].type == "agent.request"
+        assert bridge.sent[0].payload["operation"] == "send_peer_message"
+        assert bridge.sent[0].payload["arguments"]["recipient_agent_id"] == "udf"
+        assert bridge.sent[0].payload["arguments"]["reply_to"] == "peer-msg-1"
+        assert bridge.sent[0].payload["arguments"]["message"] == "收到，这边继续处理"
         assert not runtime.store.list("notification")
         messages = runtime.store.messages(runtime.main_session()["id"], limit=20)
         user_msg = next(m for m in messages if m["role"] == "user")

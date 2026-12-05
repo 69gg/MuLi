@@ -27,6 +27,7 @@ from muli.integrations.attention import (
     received_event_data,
 )
 from muli.integrations.chiliarch import (
+    ChiliarchAuthError,
     ChiliarchBridge,
     ChiliarchConfig,
     ChiliarchConnectionError,
@@ -201,6 +202,7 @@ class IntegrationManager:
         envelope: Envelope,
         summary: dict[str, Any],
         idempotency_key: str | None,
+        idempotency_scope: str | None = None,
         request_record: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         fingerprint = hashlib.sha256(
@@ -215,8 +217,9 @@ class IntegrationManager:
                 allow_nan=False,
             ).encode("utf-8")
         ).hexdigest()
+        idem_namespace = idempotency_scope or envelope.type
         key_id = (
-            f"{self._scope}:{envelope.type}:{idempotency_key}"
+            f"{self._scope}:{idem_namespace}:{idempotency_key}"
             if idempotency_key is not None
             else None
         )
@@ -264,7 +267,7 @@ class IntegrationManager:
                     self.store.db,
                     "chiliarch_idempotency",
                     {
-                        "id": f"{envelope.type}:{idempotency_key}",
+                        "id": f"{idem_namespace}:{idempotency_key}",
                         "fingerprint": fingerprint,
                         "envelope_id": envelope.id,
                         **(
@@ -339,32 +342,61 @@ class IntegrationManager:
             runtime._guard_request(request, "external")
             self._require_ready_scope()
             key = self._validate_idempotency_key(args.get("idempotency_key"))
-            message_type = args.get("message_type", "agent.message")
+            message_type = args.get("message_type")
             message = args["message"]
+            peer_request_id = (
+                hashlib.sha256(f"chiliarch_send:{key}".encode()).hexdigest()
+                if key is not None
+                else str(uuid4())
+            )
             envelope = build_message_envelope(
                 message,
                 message_type=message_type,
                 correlation_id=args.get("correlation_id"),
                 recipient=args.get("recipient"),
                 task_id=args.get("task_id"),
+                recipient_task_id=args.get("recipient_task_id"),
                 channel=args.get("channel"),
+                reply_to=args.get("reply_to"),
                 wake=args.get("wake"),
                 metadata=args.get("metadata"),
+                request_id=peer_request_id,
                 max_message_bytes=self.bridge.config.max_message_bytes
                 if self.bridge is not None
                 else ChiliarchConfig.max_message_bytes,
             )
+            request_record: dict[str, Any] | None = None
+            if envelope.type == "agent.request":
+                request_record = {
+                    "id": str(envelope.payload["request_id"]),
+                    "operation": "send_peer_message",
+                    "arguments": dict(envelope.payload["arguments"]),
+                    "message": message[:1000],
+                    "state": "queued",
+                    "envelope_id": envelope.id,
+                    "created_at": now(),
+                    "sent_at": None,
+                    "resolved_at": None,
+                    "result": None,
+                    "error": None,
+                }
             return self._enqueue_outbound_record(
                 envelope=envelope,
                 summary={
                     "message": message[:4000],
                     "recipient": args.get("recipient"),
-                    "task_id": args.get("task_id"),
+                    "recipient_agent_id": args.get("recipient"),
                     "channel": args.get("channel"),
+                    "channel_id": args.get("channel"),
+                    "task_id": args.get("task_id"),
+                    "recipient_task_id": args.get("recipient_task_id"),
+                    "reply_to": args.get("reply_to"),
                     "wake": args.get("wake"),
                     "metadata": args.get("metadata"),
                 },
                 idempotency_key=key,
+                idempotency_scope="chiliarch_send",
+                request_record=request_record,
             )
 
         async def send_request(args: dict[str, Any]) -> dict[str, Any]:
@@ -411,6 +443,7 @@ class IntegrationManager:
                     "arguments": dict(arguments),
                 },
                 idempotency_key=key,
+                idempotency_scope="chiliarch_send",
                 request_record=request_record,
             )
 
@@ -445,22 +478,31 @@ class IntegrationManager:
             ),
             Tool(
                 "chiliarch_send",
-                "主助手向已配对 chiliarch 发送 agent.message 或 collaboration.message（持久写入 outbox 异步发送）；"
+                "主助手向已配对 chiliarch 发送消息（联系总管用 agent.contact，发往同伴/频道会通过 "
+                "agent.request 的 send_peer_message 投递；持久写入 outbox 异步发送）；"
                 "返回 queued=true 不代表已送达，可传 idempotency_key 防止重试重复发送",
                 parameters(
                     {
                         "message": {
-                            **string("要发送给 chiliarch 或目标 agent 的正文"),
+                            **string("要发送给 chiliarch 总管、同伴或频道的正文"),
                             "minLength": 1,
                         },
                         "message_type": {
                             "type": "string",
-                            "enum": ["agent.message", "collaboration.message"],
+                            "enum": ["agent.contact", "peer"],
                         },
-                        "recipient": string("collaboration.message 可选目标 agent ID"),
-                        "correlation_id": string("可选关联原入站信封 ID"),
-                        "task_id": string("可选关联任务 ID"),
-                        "channel": string("可选关联协作频道"),
+                        "recipient": string(
+                            "同伴私信目标 agent ID（与 channel 二选一；不传二者则发送 agent.contact 给总管）"
+                        ),
+                        "channel": string(
+                            "协作频道 ID（与 recipient 二选一；不能组合 recipient_task_id 或 wake=true）"
+                        ),
+                        "correlation_id": string("可选关联原入站传输信封 ID"),
+                        "task_id": string("可选来源任务 ID"),
+                        "recipient_task_id": string("可选目标同伴任务 ID（仅用于私信）"),
+                        "reply_to": string(
+                            "可选回复的同伴业务消息 payload.message_id（非传输信封 ID）"
+                        ),
                         "wake": {"type": "boolean"},
                         "metadata": {"type": "object"},
                         "idempotency_key": {
@@ -967,6 +1009,28 @@ class IntegrationManager:
                         req["error"] = error
                     self._put(db, "chiliarch_request", req)
 
+    def _mark_raw_outbound_error(
+        self, db: sqlite3.Connection, record: dict[str, Any], error: str
+    ) -> None:
+        raw_id = record.get("id")
+        if isinstance(raw_id, str) and raw_id:
+            outbound = self.store.get("chiliarch_outbound", f"{self._scope}:{raw_id}")
+            if outbound is not None:
+                outbound["state"] = "error"
+                outbound["duplicate"] = None
+                outbound["error"] = error
+                self._put(db, "chiliarch_outbound", outbound)
+        raw_envelope = record.get("envelope")
+        if isinstance(raw_envelope, dict) and raw_envelope.get("type") == "agent.request":
+            payload = raw_envelope.get("payload")
+            request_id = payload.get("request_id") if isinstance(payload, dict) else None
+            if isinstance(request_id, str) and request_id:
+                req = self.store.get("chiliarch_request", f"{self._scope}:{request_id}")
+                if req is not None and req.get("state") == "queued":
+                    req["state"] = "error"
+                    req["error"] = error
+                    self._put(db, "chiliarch_request", req)
+
     async def _sender(self) -> None:
         assert self.bridge is not None
         delay = self.bridge.config.reconnect_initial_seconds
@@ -978,8 +1042,9 @@ class IntegrationManager:
                 if self._closing:
                     return
                 await self.runtime.maintenance.admission.wait()
-                envelope = Envelope.from_dict(record["envelope"])
+                envelope: Envelope | None = None
                 try:
+                    envelope = Envelope.from_dict(record.get("envelope"))
                     with self.runtime.maintenance.admission.operation():
                         receipt = await self.bridge.send(envelope)
                         with self.store.db:
@@ -998,17 +1063,34 @@ class IntegrationManager:
                     delay = min(delay * 2, self.bridge.config.reconnect_max_seconds)
                     self._outgoing.set()
                     break
-                except ChiliarchProtocolError as exc:
+                except ChiliarchAuthError as exc:
                     self.last_error = str(exc)
-                    with self.store.db:
-                        self._mark_outbound(
-                            self.store.db,
-                            envelope,
-                            state="error",
-                            error=str(exc)[:500],
-                        )
+                    if envelope is not None:
+                        with self.store.db:
+                            self._mark_outbound(
+                                self.store.db,
+                                envelope,
+                                state="error",
+                                error=str(exc)[:500],
+                            )
                     self.bridge.stop()
                     return
+                except ChiliarchProtocolError as exc:
+                    with self.store.db:
+                        self.store.db.execute(
+                            "DELETE FROM objects WHERE kind='chiliarch_outbox' AND id=?",
+                            (record["id"],),
+                        )
+                        if envelope is not None:
+                            self._mark_outbound(
+                                self.store.db,
+                                envelope,
+                                state="error",
+                                error=str(exc)[:500],
+                            )
+                        else:
+                            self._mark_raw_outbound_error(self.store.db, record, str(exc)[:500])
+                    delay = self.bridge.config.reconnect_initial_seconds
                 else:
                     delay = self.bridge.config.reconnect_initial_seconds
             if self._records("chiliarch_outbox"):

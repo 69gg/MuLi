@@ -24,7 +24,15 @@ class ChiliarchError(Exception):
 
 
 class ChiliarchProtocolError(ChiliarchError):
-    """认证、配置或协议错误；必须修正后再启动。"""
+    """认证、配置或协议错误；必须修正后再启动或拒绝该条出站消息。"""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ChiliarchAuthError(ChiliarchProtocolError):
+    """凭据缺失、无效或被吊销；必须停止连接并重新配对。"""
 
 
 class ChiliarchConnectionError(ChiliarchError):
@@ -264,7 +272,7 @@ class ChiliarchBridge:
 
     def _headers(self) -> dict[str, str]:
         if not self.config.credential:
-            raise ChiliarchProtocolError("请先配对并保存 chiliarch agent 凭据")
+            raise ChiliarchAuthError("请先配对并保存 chiliarch agent 凭据")
         return {"Authorization": f"Bearer {self.config.credential}"}
 
     @contextlib.asynccontextmanager
@@ -282,7 +290,15 @@ class ChiliarchBridge:
             return
         if response.status_code in {408, 425, 429} or response.status_code >= 500:
             raise ChiliarchConnectionError(f"chiliarch 暂时不可用（HTTP {response.status_code}）")
-        raise ChiliarchProtocolError(f"chiliarch 请求被拒绝（HTTP {response.status_code}）")
+        if response.status_code == 401:
+            raise ChiliarchAuthError(
+                f"chiliarch 凭据无效或已吊销（HTTP {response.status_code}）",
+                status_code=401,
+            )
+        raise ChiliarchProtocolError(
+            f"chiliarch 请求被拒绝（HTTP {response.status_code}）",
+            status_code=response.status_code,
+        )
 
     @staticmethod
     def _json(data: bytes) -> JsonObject:
@@ -403,7 +419,7 @@ class ChiliarchBridge:
             async for chunk in response.aiter_bytes():
                 for frame in decoder.feed(chunk):
                     if frame.event == "revoked":
-                        raise ChiliarchProtocolError("chiliarch agent 凭据已吊销")
+                        raise ChiliarchAuthError("chiliarch agent 凭据已吊销")
                     if frame.event != "message":
                         continue
                     try:
@@ -496,54 +512,95 @@ class ChiliarchBridge:
 def build_message_envelope(
     message: str,
     *,
-    message_type: Literal["agent.message", "collaboration.message"] = "agent.message",
+    message_type: Literal["agent.contact", "peer", "agent.message", "collaboration.message"]
+    | None = None,
     correlation_id: str | None = None,
     recipient: str | None = None,
     task_id: str | None = None,
+    recipient_task_id: str | None = None,
     channel: str | None = None,
+    reply_to: str | None = None,
     wake: bool | None = None,
     metadata: JsonObject | None = None,
-    message_id: str | None = None,
+    request_id: str | None = None,
     envelope_id: str | None = None,
     max_message_bytes: int = ChiliarchConfig.max_message_bytes,
 ) -> Envelope:
-    """构造并校验出站 agent.message / collaboration.message 协议信封。"""
-    if message_type not in {"agent.message", "collaboration.message"}:
-        raise ChiliarchProtocolError("不支持的 chiliarch 消息信封类型")
+    """构造并校验出站 agent.contact 或 send_peer_message（agent.request）协议信封。"""
     if not isinstance(message, str) or not message.strip():
         raise ValueError("发送给 chiliarch 的消息正文不能为空")
     if metadata is not None and not isinstance(metadata, dict):
         raise ValueError("chiliarch 消息 metadata 必须是 JSON 对象")
-    payload: JsonObject = {"message": message}
-    if message_type == "agent.message":
-        if metadata is not None:
-            payload["metadata"] = dict(metadata)
+    if message_type is None:
+        resolved_kind = (
+            "peer" if (recipient is not None or channel is not None) else "agent.contact"
+        )
+    elif message_type in {"agent.contact", "agent.message"}:
+        resolved_kind = "agent.contact"
+    elif message_type in {"peer", "collaboration.message"}:
+        resolved_kind = "peer"
     else:
-        resolved_message_id = message_id or str(uuid4())
-        _text(resolved_message_id, "message_id")
-        payload["message_id"] = resolved_message_id
-        if recipient is not None:
-            payload["to_agent_id"] = _text(recipient, "recipient")
+        raise ChiliarchProtocolError("不支持的 chiliarch 消息信封类型")
+
+    if resolved_kind == "agent.contact":
+        if (
+            recipient is not None
+            or channel is not None
+            or recipient_task_id is not None
+            or reply_to is not None
+            or wake is not None
+        ):
+            raise ValueError("发送给 chiliarch 总管的 agent.contact 消息不支持同伴或频道参数")
+        contact_metadata: JsonObject = dict(metadata) if metadata is not None else {}
         if task_id is not None:
-            payload["task_id"] = _text(task_id, "task_id")
-        if channel is not None:
-            payload["channel"] = _text(channel, "channel")
-        if wake is not None:
-            if type(wake) is not bool:
-                raise ValueError("chiliarch wake 必须为布尔值")
-            payload["wake"] = wake
-        if metadata is not None:
-            payload["metadata"] = dict(metadata)
-    envelope = Envelope(
-        id=envelope_id or str(uuid4()),
-        type=message_type,
+            contact_metadata["task_id"] = _text(task_id, "task_id")
+        envelope = Envelope(
+            id=envelope_id or str(uuid4()),
+            type="agent.contact",
+            correlation_id=correlation_id,
+            payload={"message": message, "metadata": contact_metadata},
+        )
+        encoded = json.dumps(envelope.to_dict(), ensure_ascii=False, allow_nan=False).encode(
+            "utf-8"
+        )
+        if len(encoded) > max_message_bytes:
+            raise ChiliarchProtocolError("上行信封超过 max_message_bytes")
+        return envelope
+
+    if bool(recipient is not None) == bool(channel is not None):
+        raise ValueError("同伴或频道消息必须在 recipient 与 channel 中二选一")
+    if len(message) > 100_000:
+        raise ValueError("同伴协作消息正文不能超过 100000 字符")
+    if wake is not None and type(wake) is not bool:
+        raise ValueError("chiliarch wake 必须为布尔值")
+    if channel is not None and (recipient_task_id is not None or wake is True):
+        raise ValueError("频道消息不能指定 recipient_task_id 或 wake=true")
+
+    resolved_task_id = _text(task_id, "task_id") if task_id is not None else None
+    arguments: JsonObject = {
+        "message": message,
+        "recipient_agent_id": _text(recipient, "recipient") if recipient is not None else None,
+        "channel_id": _text(channel, "channel") if channel is not None else None,
+        "task_id": resolved_task_id,
+        "recipient_task_id": (
+            _text(recipient_task_id, "recipient_task_id") if recipient_task_id is not None else None
+        ),
+        "reply_to": _text(reply_to, "reply_to") if reply_to is not None else None,
+        "wake": bool(wake) if wake is not None else False,
+    }
+    req_metadata: JsonObject = dict(metadata) if metadata is not None else {}
+    if resolved_task_id is not None and "task_id" not in req_metadata:
+        req_metadata["task_id"] = resolved_task_id
+    return build_request_envelope(
+        "send_peer_message",
+        arguments=arguments,
+        message="",
+        metadata=req_metadata,
+        request_id=request_id,
         correlation_id=correlation_id,
-        payload=payload,
+        envelope_id=envelope_id,
+        max_message_bytes=max_message_bytes,
     )
-    encoded = json.dumps(envelope.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
-    if len(encoded) > max_message_bytes:
-        raise ChiliarchProtocolError("上行信封超过 max_message_bytes")
-    return envelope
 
 
 def build_request_envelope(
@@ -590,6 +647,7 @@ def build_request_envelope(
 
 
 __all__ = [
+    "ChiliarchAuthError",
     "ChiliarchBridge",
     "ChiliarchConfig",
     "ChiliarchConnectionError",

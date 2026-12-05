@@ -363,8 +363,15 @@ def read_message(
                 "AND length(CAST(envelope AS BLOB))<=? THEN CASE WHEN json_valid(envelope) "
                 "THEN envelope END END AS data FROM inbox WHERE id=?) "
                 "SELECT substr(CAST(json_extract(data,'$.correlation_id') AS TEXT),1,128), "
-                "substr(CAST(json_extract(data,'$.payload.from_agent_id') AS TEXT),1,128), "
-                "substr(CAST(json_extract(data,'$.payload.task_id') AS TEXT),1,128) "
+                "substr(CAST(COALESCE("
+                "json_extract(data,'$.payload.sender_agent_id'),"
+                "json_extract(data,'$.payload.from_agent_id')"
+                ") AS TEXT),1,128), "
+                "substr(CAST(json_extract(data,'$.payload.message_id') AS TEXT),1,128), "
+                "substr(CAST(json_extract(data,'$.payload.channel_id') AS TEXT),1,128), "
+                "substr(CAST(json_extract(data,'$.payload.task_id') AS TEXT),1,128), "
+                "substr(CAST(json_extract(data,'$.payload.source_task_id') AS TEXT),1,128), "
+                "substr(CAST(json_extract(data,'$.payload.reply_to') AS TEXT),1,128) "
                 "FROM inbox_message",
                 (_ENVELOPE_BYTES, inbox_id),
             ).fetchone()
@@ -408,11 +415,27 @@ def read_message(
         f"envelope_id={proof['envelope_id']}",
     ]
     if extra_row is not None:
-        correlation_id, from_agent, task_id = extra_row
-        if isinstance(from_agent, str) and from_agent:
-            header_parts.append(f"from_agent_id={from_agent}")
+        (
+            correlation_id,
+            sender_agent,
+            message_id,
+            channel_id,
+            task_id,
+            source_task_id,
+            reply_to,
+        ) = extra_row
+        if isinstance(sender_agent, str) and sender_agent:
+            header_parts.append(f"sender_agent_id={sender_agent}")
+        if isinstance(message_id, str) and message_id:
+            header_parts.append(f"message_id={message_id}")
+        if isinstance(channel_id, str) and channel_id:
+            header_parts.append(f"channel_id={channel_id}")
         if isinstance(task_id, str) and task_id:
             header_parts.append(f"task_id={task_id}")
+        if isinstance(source_task_id, str) and source_task_id:
+            header_parts.append(f"source_task_id={source_task_id}")
+        if isinstance(reply_to, str) and reply_to:
+            header_parts.append(f"reply_to={reply_to}")
         if isinstance(correlation_id, str) and correlation_id:
             header_parts.append(f"correlation_id={correlation_id}")
     detail = (

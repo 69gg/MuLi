@@ -142,7 +142,7 @@ def make_bridge(
 - **主助手工具**（`src/muli/integrations/manager.py` 与 `src/muli/integrations/history.py`）：
   - `chiliarch_status`（`read`）：查看连接状态、配对身份、任务队列、待发 `outbox` 与未决 `agent.request` 数量（不返回 `credential`）。
   - `chiliarch_history`（`read`）：按当前配对 `scope` 分页检索 `incoming` / `outgoing` / `requests` / `tasks`，并支持按 `id` + `section` + `offset_bytes` + `revision` 有界续读原 JSON；`incoming` 正文始终标为不可信外部资料。
-  - `chiliarch_send`（`external`）：持久化写入 `chiliarch_outbox` 与 `chiliarch_outbound` 异步发送 `agent.message` 或 `collaboration.message`（支持 `idempotency_key` 幂等去重与冲突校验），返回 `queued=true` 不代表对方已收到。
+  - `chiliarch_send`（`external`）：持久化写入 `chiliarch_outbox` 与 `chiliarch_outbound` 异步发送消息（未指定 `recipient`/`channel` 时发送 `agent.contact` 联系总管；指定 `recipient` 或 `channel` 时构造 `agent.request` 调用 `send_peer_message` 并同步记录 `chiliarch_request`；支持 `idempotency_key` 幂等去重与冲突校验），返回 `queued=true` 不代表对方已收到。
   - `chiliarch_request`（`external`）：持久化发送 `agent.request` 并在 `chiliarch_request` 账本跟踪状态；平台回传 `request.resolved` 时在入站事务内同步更新状态、结果与错误。
   - `chiliarch_attention_status`（`read`）与 `chiliarch_attention_configure`（`write`）：查看或修改当前配对身份的消息唤醒策略（`enabled`）与后台对端自动回复开关（`auto_reply`）。等价管理 API 为 `GET/PUT /api/integrations/chiliarch/attention`。
 
