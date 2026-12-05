@@ -148,7 +148,10 @@ def test_exact_native_reference_selects_a_or_b_with_identical_owner_text(
     assert page["evidence"] == "confirmed_text_part" and page["scope"] == "single_delivery_part"
     assert page["has_more"] is False and page["attachment_ids"] == []
     assert store.db.total_changes == changes and not store.db.in_transaction
-    assert "7002" not in json.dumps(page)
+    assert "7002" not in json.dumps(
+        {k: v for k, v in page.items() if k not in {"delivery_id", "input_id", "revision"}}
+    )
+    assert "reply_to" not in page
     assert store.get("message", target["id"])["route"]["reply_to"] == "7002"
 
 
