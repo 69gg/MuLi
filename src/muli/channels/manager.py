@@ -1350,8 +1350,7 @@ class ChannelManager:
                             and event["session_id"] == notice.session_id
                             for notice in notices
                         ) or not all(
-                            isinstance(data.get(key), str) and data[key]
-                            for key in ("tool", "risk")
+                            isinstance(data.get(key), str) and data[key] for key in ("tool", "risk")
                         ):
                             raise ValueError("审批通知与原请求不一致")
                         sent: set[tuple[str, str]] = set()
@@ -1377,9 +1376,7 @@ class ChannelManager:
                                 else self.config.profile(name).max_message_chars,
                             )
                             if len(text) > limit:
-                                raise ChannelError(
-                                    "完整审批通知超过原渠道单条文本预算，保留在 Web"
-                                )
+                                raise ChannelError("完整审批通知超过原渠道单条文本预算，保留在 Web")
                             text.encode("utf-8")
                             await self.enqueue(
                                 name,
@@ -1390,9 +1387,7 @@ class ChannelManager:
                                 ),
                                 route=route,
                                 automatic=True,
-                                attention_routing=FrozenRouting.bound(
-                                    notice.reply_origin
-                                ).dump(),
+                                attention_routing=FrozenRouting.bound(notice.reply_origin).dump(),
                                 approval_notice=notice,
                             )
                     except ChannelError as error:
