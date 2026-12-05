@@ -17,6 +17,8 @@ from muli.integrations.chiliarch import (
     ChiliarchProtocolError,
     Envelope,
     _SSEDecoder,
+    build_message_envelope,
+    build_request_envelope,
 )
 
 
@@ -395,3 +397,43 @@ def test_envelope_rejects_unknown_protocol_and_naive_time() -> None:
         Envelope(type="agent.message", payload={}, protocol_version="2.0")
     with pytest.raises(ChiliarchProtocolError, match="时区"):
         Envelope(type="agent.message", payload={}, timestamp="2026-01-01T00:00:00")
+
+
+def test_outbound_envelope_builders_validate_and_bound_payloads() -> None:
+    agent_msg = build_message_envelope(
+        "你好 udf", correlation_id="in-1", metadata={"topic": "sync"}
+    )
+    assert agent_msg.type == "agent.message"
+    assert agent_msg.correlation_id == "in-1"
+    assert agent_msg.payload == {"message": "你好 udf", "metadata": {"topic": "sync"}}
+
+    collab_msg = build_message_envelope(
+        "收到",
+        message_type="collaboration.message",
+        recipient="udf",
+        task_id="task-9",
+        channel="dev",
+        wake=True,
+    )
+    assert collab_msg.type == "collaboration.message"
+    assert collab_msg.payload["to_agent_id"] == "udf"
+    assert collab_msg.payload["task_id"] == "task-9"
+    assert collab_msg.payload["channel"] == "dev"
+    assert collab_msg.payload["wake"] is True
+    assert isinstance(collab_msg.payload["message_id"], str) and collab_msg.payload["message_id"]
+
+    request_env = build_request_envelope(
+        "list_agents",
+        arguments={"limit": 10},
+        message="查询在线成员",
+        request_id="req-1",
+    )
+    assert request_env.type == "agent.request"
+    assert request_env.payload["request_id"] == "req-1"
+    assert request_env.payload["operation"] == "list_agents"
+    assert request_env.payload["arguments"] == {"limit": 10}
+
+    with pytest.raises(ValueError, match="不能为空"):
+        build_message_envelope("   ")
+    with pytest.raises(ChiliarchProtocolError, match="max_message_bytes"):
+        build_message_envelope("x" * 2048, max_message_bytes=1024)

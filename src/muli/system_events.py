@@ -20,6 +20,7 @@ from muli import __version__
 from muli.channel_health import CHANNEL_RECEIVE_FAILURE_CODES
 from muli.events import EventBus
 from muli.file_inbox import FileInboxProof, FileInboxState, read_record
+from muli.integrations.attention import EVENT_TYPE as CHILIARCH_EVENT_TYPE
 from muli.integrations.attention import ChiliarchAttentionState, read_message
 from muli.mcp_receive_errors import RECEIVE_FAILURE_CODES
 from muli.memory_source_failure import MemorySourceFailure, failure_current
@@ -1043,7 +1044,7 @@ def attention_source(
             routing,
             memory_watch_proof=watch_proof,
         )
-    if event.get("type") == "notification.created" and (
+    if event.get("type") == CHILIARCH_EVENT_TYPE and (
         event["data"].get("source") == "chiliarch"
         or event["data"].get("producer") == "chiliarch_message"
     ):

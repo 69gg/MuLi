@@ -129,12 +129,16 @@ function projectConversation(previous, next, event, history) {
     for (let index = items.length - 1; index >= 0; index--) if (items[index].kind === "message" && (items[index].message.delivery_status === "pending" || previous.queued.includes(String(items[index].message.id)))) items.splice(index, 1);
   }
   if (["run.completed", "run.cancelled", "run.failed", "run.paused", "session.recovered"].includes(event.type)) {
-    for (let index = 0; index < items.length; index++) {
-      const item = items[index];
-      if (item.runId !== runId) continue;
-      if (item.kind === "reasoning") items[index] = { ...item, streaming: false };
-      if (item.kind === "message" && item.message.streaming) items[index] = { ...item, message: { ...item.message, streaming: false, interrupted: event.type !== "run.completed", ...(event.type === "run.paused" ? { paused: true } : {}) } };
-      if (item.kind === "tool") items[index] = { ...item, tool: unknownTools([item.tool], runId)[0] };
+    if (event.type === "run.completed" && data.silent === true && runId) {
+      for (let index = items.length - 1; index >= 0; index--) if (items[index].runId === runId) items.splice(index, 1);
+    } else {
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index];
+        if (item.runId !== runId) continue;
+        if (item.kind === "reasoning") items[index] = { ...item, streaming: false };
+        if (item.kind === "message" && item.message.streaming) items[index] = { ...item, message: { ...item.message, streaming: false, interrupted: event.type !== "run.completed", ...(event.type === "run.paused" ? { paused: true } : {}) } };
+        if (item.kind === "tool") items[index] = { ...item, tool: unknownTools([item.tool], runId)[0] };
+      }
     }
   }
   return { ...next, timeline: items, timelineRound: round, timelineSerial: serial };
@@ -177,7 +181,7 @@ function projectReplyCandidates(previous, next, event) {
 /** Entries are ready to render in order: message, reasoning, or tool. */
 export function conversationItems(state) {
   return conversationEntries(state)
-    .filter((item) => item.kind !== "message" || ["user", "assistant"].includes(item.message.role) && (item.message.content || item.message.attachments?.length || item.message.attachment_ids?.length || item.message.pending || item.message.streaming));
+    .filter((item) => item.kind !== "message" || !item.message.silent && ["user", "assistant"].includes(item.message.role) && (item.message.content || item.message.attachments?.length || item.message.attachment_ids?.length || item.message.pending || item.message.streaming));
 }
 
 function restoreConversation(state, detail) {

@@ -135,19 +135,24 @@ def make_bridge(
 
 身份范围由服务地址和 agent ID 共同决定。换服务或重新配对为另一身份后，不执行旧身份的排队任务，也不把旧回执发送给新身份。重启时 `running/cancelling` 标为 `interrupted` 并上报，不重复可能已产生的副作用；尚未开始的 `queued` 任务可以继续。
 
-外部任务使用本机 `default_mode`。远端 `parameters.mode` 仅为不可信资料，不能升级为 `yolo`。`workdir` 必须是本机允许目录中的现有绝对目录，仅作为任务资料传给模型，不修改进程 cwd，也不声称提供仓库沙箱。未派任务的 `agent.message/collaboration.message` 默认只进入收件箱，远端 `wake=true` 本身不授予提醒或模型权限。未实现的 `repository.command` 明确返回失败，不声明仓库命令能力。
+外部任务使用本机 `default_mode`。远端 `parameters.mode` 仅为不可信资料，不能升级为 `yolo`。`workdir` 必须是本机允许目录中的现有绝对目录，仅作为任务资料传给模型，不修改进程 cwd，也不声称提供仓库沙箱。未实现 `repository.command` 明确返回失败，不声明仓库命令能力。所有入站信封先原子持久化至 `inbox` 再 ACK；为避免打扰用户，入站消息和任务不再无条件生成面向用户的 `notification` 或桌面弹窗。
 
-## 普通消息提醒（默认关闭）
+## AI 主动处理、收发工具与静默分流
 
-主人可用 `chiliarch_attention_status` 读取状态，以 `chiliarch_attention_configure({"enabled":true})` 开启当前配对身份以后新消息的提醒；关闭传 `false`。配置工具为 write 风险，只允许主人主会话调用，沿用正常审批。等价管理 API 为 `GET/PUT /api/integrations/chiliarch/attention`，PUT 的完整 JSON 仅为 `{"enabled":true}` 或 `{"enabled":false}`；沿用管理页登录、同源、JSON、配置锁及维护门。此操作只保存本地策略，不配对或连接服务；需要已经保存有效接入配置。
+- **主助手工具**（`src/muli/integrations/manager.py` 与 `src/muli/integrations/history.py`）：
+  - `chiliarch_status`（`read`）：查看连接状态、配对身份、任务队列、待发 `outbox` 与未决 `agent.request` 数量（不返回 `credential`）。
+  - `chiliarch_history`（`read`）：按当前配对 `scope` 分页检索 `incoming` / `outgoing` / `requests` / `tasks`，并支持按 `id` + `section` + `offset_bytes` + `revision` 有界续读原 JSON；`incoming` 正文始终标为不可信外部资料。
+  - `chiliarch_send`（`external`）：持久化写入 `chiliarch_outbox` 与 `chiliarch_outbound` 异步发送 `agent.message` 或 `collaboration.message`（支持 `idempotency_key` 幂等去重与冲突校验），返回 `queued=true` 不代表对方已收到。
+  - `chiliarch_request`（`external`）：持久化发送 `agent.request` 并在 `chiliarch_request` 账本跟踪状态；平台回传 `request.resolved` 时在入站事务内同步更新状态、结果与错误。
+  - `chiliarch_attention_status`（`read`）与 `chiliarch_attention_configure`（`write`）：查看或修改当前配对身份的消息唤醒策略（`enabled`）与后台对端自动回复开关（`auto_reply`）。等价管理 API 为 `GET/PUT /api/integrations/chiliarch/attention`。
 
-策略保存为独立 SQLite 对象，主 `Settings` 和 `attention.events` 三项不变。状态返回当前 scope、revision、实际开关和固定原因；身份变化后旧策略不自动应用于新身份，坏值或未知版本不会自动重置。旧版读取主配置仍兼容，但不会执行这项新提醒功能。
+- **策略与权限门控**：
+  - 配对且启用 Chiliarch（且总 `attention.enabled=true`）时，新到达的 `agent.message`、`collaboration.message`、`request.resolved` 与 `native.response` 默认通过内部事件 `chiliarch.received` 在主任务空闲后唤醒 AI 评估，不向用户推送通知。可用 `chiliarch_attention_configure({"enabled":false})` 显式关闭。
+  - 策略保存为独立 SQLite 对象（`schema_version=2`，兼容读取旧 `schema_version=1` 记录），不改主 `Settings` 与 `attention.events`；身份切换后自动隔离，`auto_reply` 默认保持 `false`。
+  - 后台唤醒回合（`system:attention`）收到 Chiliarch 资料后，AI 自行判断是否需要回复对端或转告主人：若只需内部消化或回复对端，以空文本结束并标记 `silent=true`，不外发渠道、不在主对话渲染气泡；仅当确有必要时再输出说明、写入 `notify` 或显式调用 `channel_send`。
+  - `auto_reply=false` 时，后台唤醒回合中的 `chiliarch_send` 强制收紧为 `ask` 等待主人批准；`auto_reply=true` 时，后台 `chiliarch_send` 遵循主会话当前 `ask/auto/yolo` 模式（`ask` 仍询问主人，`auto` 由独立审查判断，`yolo` 直接放行）。`chiliarch_request` 在后台唤醒回合始终保持 `ask`。
 
-开启后，仅首次持久接收、正文为非空白字符串的两类普通消息可成为注意事项。inbox、通知和事件在同一事务中提交后才 ACK；重复只唤醒已有事件，不重建通知或重新授权。通知稳定 ID 绑定接收连接的真实 scope，同 ID 换身份也不会覆盖或冲突。开启不会补授权旧消息，远端 `wake/metadata` 不能改变策略或来源。
-
-提醒复用 [Attention](attention.md) 的自然空闲等待、游标和去重凭据：外部正文明确标为资料，每条最多 4000 字符且服从当前正文预算，仅开放读取工具，不运行任务、不改配置、不自动回信 chiliarch。需要总 `attention.enabled` 开启；主模型未配置时仍可保留一批已接纳资料。首次接收时按 `channels.proactive` 冻结默认或显式记忆绑定的目的地，默认 WebUI；后续不从消息猜地址，也不会改发给新默认。已接纳资料保持原历史身份，不撤销所有既有 ingress/outbox。
-
-来源核验使用固定主键与 SQL 字节上限，不先加载完整 payload 再截取。坏策略或过大证明只使本 producer 无法自动提醒，原入站 ACK 和其他提醒不受影响。实现、预算及本地验证边界见 [chiliarch 提醒设计](chiliarch-attention-design.md)。
+实现、预算及本地验证边界见 [chiliarch 提醒设计](chiliarch-attention-design.md)。
 
 ## 持久化与安全重放
 

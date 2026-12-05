@@ -2316,6 +2316,10 @@ class Store:
             message["channel_reference"] = payload["channel_reference"]
         if "owner_question_answer" in payload:
             message["owner_question_answer"] = payload["owner_question_answer"]
+        if "attention_chiliarch" in payload:
+            message["attention_chiliarch"] = payload["attention_chiliarch"]
+        if "silent" in payload:
+            message["silent"] = bool(payload["silent"])
         return message
 
     def _archive_input(
@@ -2362,12 +2366,14 @@ class Store:
         apply: Callable[[sqlite3.Connection], None] | None = None,
         namespace: str = "",
         notification: dict[str, Any] | None = None,
+        notify_user: bool = True,
+        internal_event: tuple[str, dict[str, Any]] | None = None,
     ) -> bool:
-        """Persist envelope, notice and its event atomically before upstream ACK.
+        """Persist envelope, optional notice and its event atomically before upstream ACK.
 
-        ``notification`` is host-produced metadata, never a remote envelope field.
-        The caller only wakes the bus after this transaction; duplicates do not
-        append another event.
+        ``notification`` and ``internal_event`` are host-produced metadata, never
+        remote envelope fields. The caller only wakes the bus after this
+        transaction; duplicates do not append another event.
         """
         serialized = json.dumps(
             envelope,
@@ -2391,33 +2397,36 @@ class Store:
                 return False
             if apply is not None:
                 apply(self.db)
-            notice = (
-                notification
-                if notification is not None
-                else {
-                    "id": identifier,
-                    "title": str(envelope.get("type", "chiliarch")),
-                    "content": json.dumps(envelope.get("payload", {}), ensure_ascii=False),
-                    "source": "chiliarch",
-                    "read": False,
-                    "created_at": now(),
-                }
-            )
-            self.db.execute(
-                "INSERT INTO objects VALUES('notification',?,?,?)",
-                (notice["id"], json.dumps(notice, ensure_ascii=False), now()),
-            )
-            self._event(
-                "notification.created",
-                {
-                    "id": notice["id"],
-                    "source": notice["source"],
-                    "type": envelope["type"],
-                    **{
-                        field: notice[field]
-                        for field in ("created_at", "producer", "attention")
-                        if field in notice
+            if notify_user:
+                notice = (
+                    notification
+                    if notification is not None
+                    else {
+                        "id": identifier,
+                        "title": str(envelope.get("type", "chiliarch")),
+                        "content": json.dumps(envelope.get("payload", {}), ensure_ascii=False),
+                        "source": "chiliarch",
+                        "read": False,
+                        "created_at": now(),
+                    }
+                )
+                self.db.execute(
+                    "INSERT INTO objects VALUES('notification',?,?,?)",
+                    (notice["id"], json.dumps(notice, ensure_ascii=False), now()),
+                )
+                self._event(
+                    "notification.created",
+                    {
+                        "id": notice["id"],
+                        "source": notice["source"],
+                        "type": envelope["type"],
+                        **{
+                            field: notice[field]
+                            for field in ("created_at", "producer", "attention")
+                            if field in notice
+                        },
                     },
-                },
-            )
+                )
+            if internal_event is not None:
+                self._event(internal_event[0], internal_event[1])
         return True

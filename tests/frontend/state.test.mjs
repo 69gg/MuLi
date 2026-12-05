@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyEvent, createSessionState, hydrateSession, isRunning, toolStatusLabel, safeURL, parseJSONField, formatTimestamp, toDateTimeLocal, fromDateTimeLocal, messagePresentation } from "../../web/state.mjs";
+import { applyEvent, conversationItems, createSessionState, hydrateSession, isRunning, toolStatusLabel, safeURL, parseJSONField, formatTimestamp, toDateTimeLocal, fromDateTimeLocal, messagePresentation } from "../../web/state.mjs";
 
 test("duplicate SSE replay never duplicates streamed tokens or tool calls", () => {
   let state = applyEvent(createSessionState(), { id: 1, type: "run.started", data: { run_id: "r1" } });
@@ -246,4 +246,36 @@ test("not-executed results remain distinct from successes and execution failures
   }
   assert.equal(toolStatusLabel({ status: "failed" }), "执行失败");
   assert.equal(toolStatusLabel({ status: "completed" }), "已完成");
+});
+
+test("silent chiliarch runs and messages stay hidden from chat timeline", () => {
+  const trigger = {
+    id: "chiliarch-in-1",
+    role: "user",
+    principal: "system:attention",
+    source: "system:attention",
+    content: "来自 chiliarch 的消息",
+    silent: true,
+  };
+  let state = createSessionState();
+  for (const event of [
+    { id: 1, type: "attention.queued", data: { message: trigger } },
+    { id: 2, type: "run.started", data: { run_id: "silent-run" } },
+    { id: 3, type: "tool.started", data: { call_id: "c1", name: "chiliarch_send", arguments: { message: "hi" } } },
+    { id: 4, type: "tool.completed", data: { call_id: "c1", name: "chiliarch_send", status: "completed", result: "{}" } },
+    { id: 5, type: "message.completed", data: { message: { id: "a1", role: "assistant", content: "", silent: true } } },
+    { id: 6, type: "run.completed", data: { run_id: "silent-run", result_message_id: "a1", silent: true } },
+  ]) state = applyEvent(state, event);
+  assert.equal(conversationItems(state).length, 0);
+
+  const hydrated = hydrateSession({
+    messages: [trigger, { id: "a1", role: "assistant", content: "", silent: true }],
+    events: [
+      { id: 2, type: "run.started", data: { run_id: "silent-run" } },
+      { id: 3, type: "tool.started", data: { call_id: "c1", name: "chiliarch_send" } },
+      { id: 4, type: "tool.completed", data: { call_id: "c1", name: "chiliarch_send", status: "completed" } },
+      { id: 6, type: "run.completed", data: { run_id: "silent-run", silent: true } },
+    ],
+  });
+  assert.equal(conversationItems(hydrated).length, 0);
 });

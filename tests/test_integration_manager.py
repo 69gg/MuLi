@@ -53,6 +53,17 @@ class FakeRuntime:
         self.started: list[tuple[str, str, Mode | None]] = []
         self.release = asyncio.Event()
         self.block = False
+        self._closing = False
+        self.tool_session_id: str | None = None
+        self._tool_execution: Any = None
+        self.run_ids: dict[str, str] = {}
+        self._stopping: dict[str, int] = {}
+
+    def request_context(self, session_id: str) -> Any:
+        return None
+
+    def _guard_request(self, request: Any, risk: str | None = None) -> None:
+        return None
 
     def new_session(self, title: str = "新会话", mode: Mode | None = None) -> dict[str, Any]:
         return self.store.put("session", {"id": new_id(), "title": title, "mode": mode})
@@ -184,7 +195,7 @@ def test_conflicting_task_rolls_back_message_and_notification(tmp_path: Path) ->
             else:
                 raise AssertionError("task identity conflict was not rejected")
             assert runtime.store.db.execute("SELECT count(*) FROM inbox").fetchone()[0] == 1
-            assert len(runtime.store.list("notification")) == 1
+            assert len(runtime.store.list("notification")) == 0
         finally:
             await manager.close()
             runtime.store.close()
@@ -389,9 +400,164 @@ def test_peer_wake_is_notification_only_and_expired_or_outside_tasks_fail(tmp_pa
                 )
             )  # type: ignore[index]
             assert not runtime.started
-            assert len(runtime.store.list("notification")) == 3
+            assert len(runtime.store.list("notification")) == 0
+            assert runtime.store.db.execute("SELECT count(*) FROM inbox").fetchone()[0] == 3
         finally:
             await manager.close()
             runtime.store.close()
 
     asyncio.run(scenario())
+
+
+def test_send_request_resolved_and_bounded_history_lifecycle(tmp_path: Path) -> None:
+    from contextlib import ExitStack
+
+    from test_runtime import make_runtime
+
+    from muli.providers import ModelTurn, ToolCall
+
+    async def scenario() -> None:
+        turns = [
+            ModelTurn(
+                tool_calls=[
+                    ToolCall(
+                        "call-send",
+                        "chiliarch_send",
+                        '{"message":"你好 udf","message_type":"collaboration.message","recipient":"udf","idempotency_key":"msg-1"}',
+                    ),
+                    ToolCall(
+                        "call-send-dup",
+                        "chiliarch_send",
+                        '{"message":"你好 udf","message_type":"collaboration.message","recipient":"udf","idempotency_key":"msg-1"}',
+                    ),
+                    ToolCall(
+                        "call-req",
+                        "chiliarch_request",
+                        '{"operation":"list_agents","arguments":{"online":true},"message":"检查在线助手","idempotency_key":"req-1"}',
+                    ),
+                ]
+            ),
+            ModelTurn(
+                tool_calls=[
+                    ToolCall("call-status", "chiliarch_status", "{}"),
+                    ToolCall("call-hist-out", "chiliarch_history", '{"section":"outgoing"}'),
+                    ToolCall("call-hist-req", "chiliarch_history", '{"section":"requests"}'),
+                ]
+            ),
+            ModelTurn(content="已提交消息并查询记录"),
+        ]
+        runtime, _ = make_runtime(tmp_path, turns)
+        runtime.config.update(
+            {
+                "default_mode": "yolo",
+                "chiliarch": {
+                    "enabled": True,
+                    "base_url": "https://chiliarch.example",
+                    "agent_id": "agent-1",
+                    "credential": "secret",
+                },
+            }
+        )
+        manager = IntegrationManager(runtime, bridge_factory=FakeBridge)
+        runtime.add_tool_provider(manager.tools)
+        await manager.start()
+        try:
+            # First run sends two tools (deduplicated) + one request
+            result = await runtime.submit("和 udf 打个招呼并查询在线成员", mode="yolo")
+            await runtime.wait(result["run_id"])
+            bridge = cast(FakeBridge, manager.bridge)
+            await until(lambda: manager.status()["outbox"] == 0 and len(bridge.sent) == 2)
+            assert [env.type for env in bridge.sent] == ["collaboration.message", "agent.request"]
+            assert bridge.sent[0].payload["to_agent_id"] == "udf"
+            assert bridge.sent[1].payload["request_id"] == "req-1"
+
+            # Incoming request.resolved updates chiliarch_request without user notification
+            await manager._receive(
+                Envelope(
+                    type="request.resolved",
+                    correlation_id=bridge.sent[1].id,
+                    payload={
+                        "request_id": "req-1",
+                        "status": "approved",
+                        "result": {"agents": ["udf"]},
+                    },
+                )
+            )
+            assert len(runtime.store.list("notification")) == 0
+            req_record = runtime.store.get("chiliarch_request", f"{manager._scope}:req-1")
+            assert req_record is not None and req_record["state"] == "approved"
+            assert req_record["result"] == {"agents": ["udf"]}
+
+            # Inspect history directly via tool handler under main session fence
+            with ExitStack():
+                assert manager.status()["pending_requests"] == 0
+                hist_tool = runtime.tools["chiliarch_history"]
+                assert hist_tool.risk == "read"
+                assert runtime.tools["chiliarch_send"].risk == "external"
+                assert runtime.tools["chiliarch_request"].risk == "external"
+
+                # Direct call outside active execution must be rejected
+                with pytest.raises(PermissionError, match="真实工具执行"):
+                    await hist_tool.handler({"section": "all"})
+
+                # Verify stored tool outputs from the run included outgoing and request records
+                msgs = runtime.store.messages(runtime.main_session()["id"], limit=50)
+                tool_outputs = [m["content"] for m in msgs if m["role"] == "tool"]
+                assert any("deduplicated" in out for out in tool_outputs)
+                assert any("req-1" in out for out in tool_outputs)
+        finally:
+            await manager.close()
+            await runtime.close()
+
+    asyncio.run(scenario())
+
+
+def test_chiliarch_history_bounded_read_and_scope_isolation(tmp_path: Path) -> None:
+    from muli.integrations.history import ChiliarchHistory
+
+    runtime, manager = setup(tmp_path)
+    asyncio.run(manager.start())
+    try:
+        envelope = Envelope(type="agent.message", payload={"message": "hello-" + ("x" * 200)})
+        asyncio.run(manager._receive(envelope))
+        other_scope = "f" * 64
+        runtime.store.ingest(
+            Envelope(id="foreign-1", type="agent.message", payload={"message": "secret"}).to_dict(),
+            namespace=other_scope,
+            notify_user=False,
+        )
+        history = ChiliarchHistory(runtime.store, manager._scope)
+        page = history.directory(
+            section="incoming",
+            limit=10,
+            max_output_chars=4000,
+            max_results=50,
+            max_context_chars=16000,
+            deadline=1e12,
+        )
+        assert [item["id"] for item in page["items"]] == [envelope.id]
+        assert page["items"][0]["untrusted_external_data"] is True
+
+        first_chunk = history.read(
+            "incoming",
+            envelope.id,
+            length_bytes=40,
+            max_output_chars=4000,
+            max_context_chars=16000,
+            deadline=1e12,
+        )
+        assert first_chunk["has_more"] is True
+        assert "不可信资料" in first_chunk["provenance_notice"]
+        second_chunk = history.read(
+            "incoming",
+            envelope.id,
+            offset_bytes=first_chunk["next_offset_bytes"],
+            revision=first_chunk["revision"],
+            max_output_chars=4000,
+            max_context_chars=16000,
+            deadline=1e12,
+        )
+        assert second_chunk["content"]
+    finally:
+        asyncio.run(manager.close())
+        runtime.store.close()

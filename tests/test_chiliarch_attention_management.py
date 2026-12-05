@@ -70,10 +70,13 @@ async def test_policy_api_requires_owner_same_origin_and_json(integration_host: 
             await client.put(POLICY, content="{}", headers={"Content-Type": "text/plain"})
         ).status_code == 415
         assert host.runtime.store.get(POLICY_KIND, POLICY_ID) is None
-        assert (await client.get(POLICY)).json()["enabled"] is False
+        initial = (await client.get(POLICY)).json()
+        assert initial["enabled"] is True and initial["auto_reply"] is False
+        assert initial["code"] == "default_enabled"
         revision = host.runtime.bus.revision
-        response = await client.put(POLICY, json={"enabled": True})
-        assert response.status_code == 200 and response.json()["enabled"] is True
+        response = await client.put(POLICY, json={"enabled": True, "auto_reply": True})
+        assert response.status_code == 200
+        assert response.json()["enabled"] is True and response.json()["auto_reply"] is True
         assert host.runtime.bus.revision > revision
         assert "fixture-secret" not in response.text and len(response.json()["revision"]) == 32
         assert (await client.get(POLICY)).json() == response.json()
@@ -149,7 +152,7 @@ async def test_tool_uses_owner_context_configuration_lock_and_not_primary_config
     tool = runtime.tools["chiliarch_attention_configure"]
     status = runtime.tools["chiliarch_attention_status"]
     assert tool.risk == "write" and status.risk == "read"
-    assert set(tool.parameters["properties"]) == {"enabled"}
+    assert set(tool.parameters["properties"]) == {"enabled", "auto_reply"}
     assert tool.parameters["additionalProperties"] is False
     before = runtime.config.path.read_bytes()
     other = runtime.new_session()["id"]

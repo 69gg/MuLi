@@ -493,6 +493,102 @@ class ChiliarchBridge:
         self._stop_event.set()
 
 
+def build_message_envelope(
+    message: str,
+    *,
+    message_type: Literal["agent.message", "collaboration.message"] = "agent.message",
+    correlation_id: str | None = None,
+    recipient: str | None = None,
+    task_id: str | None = None,
+    channel: str | None = None,
+    wake: bool | None = None,
+    metadata: JsonObject | None = None,
+    message_id: str | None = None,
+    envelope_id: str | None = None,
+    max_message_bytes: int = ChiliarchConfig.max_message_bytes,
+) -> Envelope:
+    """构造并校验出站 agent.message / collaboration.message 协议信封。"""
+    if message_type not in {"agent.message", "collaboration.message"}:
+        raise ChiliarchProtocolError("不支持的 chiliarch 消息信封类型")
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("发送给 chiliarch 的消息正文不能为空")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("chiliarch 消息 metadata 必须是 JSON 对象")
+    payload: JsonObject = {"message": message}
+    if message_type == "agent.message":
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+    else:
+        resolved_message_id = message_id or str(uuid4())
+        _text(resolved_message_id, "message_id")
+        payload["message_id"] = resolved_message_id
+        if recipient is not None:
+            payload["to_agent_id"] = _text(recipient, "recipient")
+        if task_id is not None:
+            payload["task_id"] = _text(task_id, "task_id")
+        if channel is not None:
+            payload["channel"] = _text(channel, "channel")
+        if wake is not None:
+            if type(wake) is not bool:
+                raise ValueError("chiliarch wake 必须为布尔值")
+            payload["wake"] = wake
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+    envelope = Envelope(
+        id=envelope_id or str(uuid4()),
+        type=message_type,
+        correlation_id=correlation_id,
+        payload=payload,
+    )
+    encoded = json.dumps(envelope.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(encoded) > max_message_bytes:
+        raise ChiliarchProtocolError("上行信封超过 max_message_bytes")
+    return envelope
+
+
+def build_request_envelope(
+    operation: str,
+    *,
+    arguments: JsonObject | None = None,
+    message: str = "",
+    metadata: JsonObject | None = None,
+    request_id: str | None = None,
+    correlation_id: str | None = None,
+    envelope_id: str | None = None,
+    max_message_bytes: int = ChiliarchConfig.max_message_bytes,
+) -> Envelope:
+    """构造并校验出站 agent.request 协议信封。"""
+    if not isinstance(operation, str) or not operation.strip() or len(operation) > 128:
+        raise ValueError("chiliarch 操作名称无效")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError("chiliarch 操作 arguments 必须是 JSON 对象")
+    if not isinstance(message, str):
+        raise ValueError("chiliarch 请求说明必须为字符串")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("chiliarch 请求 metadata 必须是 JSON 对象")
+    resolved_request_id = request_id or str(uuid4())
+    _text(resolved_request_id, "request_id")
+    payload: JsonObject = {
+        "request_id": resolved_request_id,
+        "operation": operation.strip(),
+        "arguments": dict(arguments),
+        "message": message,
+        "metadata": dict(metadata) if metadata is not None else {},
+    }
+    envelope = Envelope(
+        id=envelope_id or str(uuid4()),
+        type="agent.request",
+        correlation_id=correlation_id,
+        payload=payload,
+    )
+    encoded = json.dumps(envelope.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(encoded) > max_message_bytes:
+        raise ChiliarchProtocolError("上行信封超过 max_message_bytes")
+    return envelope
+
+
 __all__ = [
     "ChiliarchBridge",
     "ChiliarchConfig",
@@ -502,4 +598,6 @@ __all__ = [
     "DeliveryReceipt",
     "Envelope",
     "PairingResult",
+    "build_message_envelope",
+    "build_request_envelope",
 ]

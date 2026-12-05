@@ -1,16 +1,18 @@
-# chiliarch 普通消息的可选 Attention
+# chiliarch 消息的 AI-First Attention 与静默分流设计
 
-本片只把 `agent.message`、`collaboration.message` 的有限正文作为外部资料提醒主人，不运行任务、不自动回复 chiliarch。原有 `task.dispatch`、ACK 和任务权限保持原合同。实现与专用回归已经完成，源码和关键回归经独立只读审查；真实服务验收仍未进行。
+本片将 `agent.message`、`collaboration.message`、`request.resolved` 与 `native.response` 的有限正文直接交给 AI 评估处理，**不无条件生成面向用户的 `notification` 或桌面弹窗**；无需汇报主人时由 AI 静默结束，仅在确有必要时转告主人。后台自动回复对端受独立 `auto_reply` 开关与本机 `ask/auto/yolo` 权限模式双重门控。
 
 ## 策略与兼容
 
-默认关闭。固定 `objects(integration_attention_policy, chiliarch-v1)` 保存版本、开关、宿主当前配对 scope 与每次替换的新 revision；缺失或身份不匹配不启用，坏值或未来版本显示固定不可用原因且不能覆盖重置。主 `Settings`、`AttentionSettings.events` 的三个 Literal 值和配置 JSON 不变。旧控制器可继续读取主配置，只忽略新增对象和消息来源；这不等于旧版实现了此功能，也不改变七领域合同的既有权限、路由或 unknown 语义。
+已配对并启用 Chiliarch 时默认开启 AI 唤醒（`enabled=true`, `auto_reply=false`, `code="default_enabled"`），仍可通过策略对象显式关闭；固定 `objects(integration_attention_policy, chiliarch-v1)`（`schema_version=2`，兼容读取 `schema_version=1`）保存版本、开关、`auto_reply`、宿主当前配对 scope 与每次替换的新 revision。身份不匹配不继承旧策略（`auto_reply` 归零），坏值或未来版本显示固定不可用原因且不能覆盖重置。主 `Settings`、`AttentionSettings.events` 和配置 JSON 不变。
 
-管理入口为 `GET/PUT /api/integrations/chiliarch/attention`。PUT 只接受严格布尔 `enabled`，scope/revision 由宿主注入。`chiliarch_attention_status` 为 read 工具，`chiliarch_attention_configure` 为 write 工具；配置工具限定主人主会话，复用既有审批、configuration_lock、关闭与维护门。HTTP 复用主人认证与同源 JSON 边界；被动实例可读策略，不能修改。策略成功替换后通知事件总线，主配置文件不变。保存不配对、不连接远端、不启动模型。总 `attention.enabled` 仍为总闸。
+管理入口为 `GET/PUT /api/integrations/chiliarch/attention`。PUT 接受严格布尔 `enabled` 和/或 `auto_reply`（至少传一项），scope/revision 由宿主注入。`chiliarch_attention_status` 为 read 工具，`chiliarch_attention_configure` 为 write 工具；配置工具限定主人主会话，复用既有审批、configuration_lock、关闭与维护门。总 `attention.enabled` 仍为总闸。
 
-## 原子接收与有界来源
+## 原子接收、静默完成与有界来源
 
-首次接收在同一 SQLite 事务中保存 inbox、notification 和 notification.created，复用 `Store._event`，不嵌套公开 `Store.event/put` 提前提交。事务成功后只 `bus.notify`；重复同 ID 同内容也可 notify，但不新建记录或事件，丢通知返回后重投可唤醒原事件。提交失败不 ACK。
+首次接收在同一 SQLite 事务中保存 `inbox`（及 `request.resolved` 对应的 `chiliarch_request`）与内部事件 `chiliarch.received`，不写入用户可见的 `notification` 或触发 `notification.created`；事务成功后只 `bus.notify`，提交失败不 ACK。
+
+`AttentionInbox` 将 `chiliarch` 批次单独隔离成批并注入“无需无条件转发用户、常规事项处理后输出空文本静默结束”的提示词。若最终回答无非空正文且未发布附件，主运行时将 `delivery_routes` 置空并在输入与空回答上标记 `silent=true`（WebUI 时间线隐藏，SQLite 保留以维持主助手连续记忆）；若 AI 输出非空正文，则揭露触发上下文并正常向用户展示。
 
 仅策略在首次接收时有效且两类消息的 `payload.message` 是非空白字符串，才冻结有限宿主来源证明、策略 revision 和 `FrozenRouting.independent`。原 payload 完整保留，Attention 只获得有限节选；远端 metadata/wake/收件人建议不能修改策略或授权。通知 ID 始终使用本次接收的不可变 scope 与原 envelope ID 的稳定 hash，inbox 与协议 ID 不改，兼容长 Unicode ID。旧连接收尾时，即使 Settings 已换身份，也不会占用新身份的通知主键；身份不匹配仅使新提醒证明无效，不丢掉原身份收件。开启不回扫旧通知或补发授权。
 

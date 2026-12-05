@@ -61,6 +61,8 @@ class Conversation:
         attention_memory_failure: MemorySourceFailure | None = None,
         attention_memory_watch: MemoryWatchMatch | None = None,
         attention_project: ProjectInboxBatch | None = None,
+        attention_chiliarch: dict[str, Any] | None = None,
+        silent: bool | None = None,
     ) -> tuple[dict[str, Any], bool]:
         if attention_project is not None and not internal:
             raise ValueError("项目资料复核仅允许受信宿主入口")
@@ -94,6 +96,8 @@ class Conversation:
             attention_memory_failure=attention_memory_failure,
             attention_memory_watch=attention_memory_watch,
             attention_project=attention_project,
+            attention_chiliarch=attention_chiliarch,
+            silent=silent,
         )
         if watch_routing is not None:
             # Only this Store-bound admission may replace the static local
@@ -123,6 +127,8 @@ class Conversation:
         attention_memory_failure: MemorySourceFailure | None = None,
         attention_memory_watch: MemoryWatchMatch | None = None,
         attention_project: ProjectInboxBatch | None = None,
+        attention_chiliarch: dict[str, Any] | None = None,
+        silent: bool | None = None,
     ) -> dict[str, Any]:
         """Validate and build input without committing; host transactions may add trusted refs."""
         if not content.strip() or len(content) > MAX_CONTENT_CHARS:
@@ -147,7 +153,7 @@ class Conversation:
             if event_id
             else new_id()
         )
-        payload = {
+        payload: dict[str, Any] = {
             "id": identifier,
             "session_id": session_id,
             "content": content,
@@ -205,4 +211,22 @@ class Conversation:
             payload["attention_memory_watch"] = attention_memory_watch.dump()
             payload["attention_routing"] = FrozenRouting().dump()
             payload["reply_origin"] = FrozenRouting().reply_origin(identifier).dump()
+        if attention_chiliarch is not None:
+            if (
+                principal != "system:attention"
+                or source != "system:attention"
+                or not isinstance(attention_chiliarch, dict)
+                or set(attention_chiliarch) != {"scope", "revision"}
+                or not isinstance(attention_chiliarch.get("scope"), str)
+                or not isinstance(attention_chiliarch.get("revision"), str)
+            ):
+                raise ValueError("chiliarch 注意事项标记仅允许有效宿主来源")
+            payload["attention_chiliarch"] = {
+                "scope": attention_chiliarch["scope"],
+                "revision": attention_chiliarch["revision"],
+            }
+        if silent is not None:
+            if type(silent) is not bool:
+                raise ValueError("silent 标记必须为布尔值")
+            payload["silent"] = silent
         return payload

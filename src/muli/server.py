@@ -315,6 +315,7 @@ def _create_app(
     from muli.integrations.manager import IntegrationManager
 
     integration = IntegrationManager(runtime, closing=lambda: configuration_closing)
+    runtime.chiliarch_attention_settings = integration.attention_settings
     runtime.add_tool_provider(integration.tools)
     runtime.maintenance.owner("integration", lambda: integration.idle)
     runtime.maintenance.owner("memory_recovery", lambda: memory_application.idle)
@@ -1975,7 +1976,7 @@ def _create_app(
         async with runtime.configuration_lock:
             if configuration_closing:
                 raise MaintenanceError("transaction_unavailable", "service_closing")
-            result = integration.replace_attention(body.enabled)
+            result = integration.replace_attention(body.enabled, auto_reply=body.auto_reply)
         await runtime.bus.notify()
         return result
 

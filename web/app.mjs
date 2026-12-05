@@ -694,7 +694,7 @@ function onConversationScroll() {
 
 function renderChat() {
   syncAnswerSpeech();
-  const items = conversationItems(state.session).filter((item) => item.kind !== "message" || ["user", "assistant"].includes(item.message.role) && (item.message.content || item.message.attachments?.length || item.message.attachment_ids?.length || item.message.pending || item.message.streaming));
+  const items = conversationItems(state.session).filter((item) => item.kind !== "message" || !item.message.silent && ["user", "assistant"].includes(item.message.role) && (item.message.content || item.message.attachments?.length || item.message.attachment_ids?.length || item.message.pending || item.message.streaming));
   const lastParts = new Map(items.filter((item) => item.kind === "message").map((item) => [String(item.message.id), String(item.id)]));
   $("#welcome").hidden = !!items.length || busy();
   const container = $("#messages");
@@ -5180,15 +5180,29 @@ async function loadCapabilityTool(id) {
 
 function renderConnectionSettings() {
   const config = state.settingsDraft.chiliarch ?? {};
+  const attention = state.status?.chiliarch?.attention;
+  const paired = Boolean(state.settingsDraft.chiliarch?.credential_set && config.enabled);
+  const toggleWake = actionButton(attention?.enabled ? "关闭消息唤醒 AI" : "开启消息唤醒 AI", "toggle-chiliarch-attention", "secondary-button", "check");
+  toggleWake.disabled = !paired;
+  const toggleReply = actionButton(attention?.auto_reply ? "关闭后台自动回复对端" : "开启后台自动回复对端", "toggle-chiliarch-auto-reply", "secondary-button", "chat");
+  toggleReply.disabled = !paired || !attention?.enabled;
+  const policyControls = element(
+    "div",
+    { class: "field-top-space" },
+    toggleWake,
+    toggleReply,
+    element("p", { class: "settings-role-hint", text: "收到的 Chiliarch 消息默认只提醒 AI 判断，不主动打扰用户；开启后台自动回复对端后，仍遵守本机 ask/auto/yolo 权限模式。" })
+  );
   const pair = element("div", { class: "pairing-row" }, field("配对码", "pairing-code", "", { placeholder: "输入 Chiliarch 配对码" }), actionButton("配对", "pair-chiliarch", "secondary-button", "link"));
-  return element("div", {}, settingsSection("Chiliarch", switchField("启用 Chiliarch 连接", "chiliarch.enabled", config.enabled), field("服务地址", "chiliarch.base_url", config.base_url ?? "", { type: "url" }), field("Agent ID", "chiliarch.agent_id", config.agent_id ?? "", { placeholder: "配对后自动填写" }), element("div", { id: "chiliarch-status" }, connectionStatus()), element("div", { class: "field-top-space" }, pair)), renderMCPSettings());
+  return element("div", {}, settingsSection("Chiliarch", switchField("启用 Chiliarch 连接", "chiliarch.enabled", config.enabled), field("服务地址", "chiliarch.base_url", config.base_url ?? "", { type: "url" }), field("Agent ID", "chiliarch.agent_id", config.agent_id ?? "", { placeholder: "配对后自动填写" }), element("div", { id: "chiliarch-status" }, connectionStatus()), policyControls, element("div", { class: "field-top-space" }, pair)), renderMCPSettings());
 }
 
 function connectionStatus() {
   const status = state.status?.chiliarch;
   const connectionLabels = { connected: "已连接", retrying: "正在重连", connecting: "正在连接", disabled: "未启用", unpaired: "未配对", disconnected: "未连接", failed: "连接失败" };
   const connectionLabel = status?.connected || status?.status === "connected" ? "已连接" : connectionLabels[status?.status] ?? "未连接";
-  return [statusList([["连接", connectionLabel], ["凭据", state.settingsDraft.chiliarch?.credential_set ? "已配对" : "未配对"]]), status?.last_error && element("p", { class: "form-error", text: status.last_error })].filter(Boolean);
+  const attention = status?.attention;
+  return [statusList([["连接", connectionLabel], ["凭据", state.settingsDraft.chiliarch?.credential_set ? "已配对" : "未配对"], ["消息唤醒 AI", attention?.enabled ? "已开启" : "未开启"], ["后台自动回复", attention?.auto_reply ? "已开启" : "关闭"]]), status?.last_error && element("p", { class: "form-error", text: status.last_error })].filter(Boolean);
 }
 
 function renderMCPSettings() {
@@ -5376,6 +5390,17 @@ async function pairChiliarch(button) {
     await request("/integrations/chiliarch/pair", { method: "POST", body: { code, name: "MuLi" } });
     state.settingsDraft = null;
     toast("配对已完成"); await switchView("settings");
+  } catch (error) { displaySettingsError(error); }
+  finally { button.disabled = false; }
+}
+
+async function toggleChiliarchAttention(button, field) {
+  const current = state.status?.chiliarch?.attention ?? {};
+  button.disabled = true;
+  try {
+    const updated = await request("/integrations/chiliarch/attention", { method: "PUT", body: { [field]: !current[field] } });
+    if (state.status?.chiliarch) state.status.chiliarch.attention = updated;
+    renderOtherView(); toast("Chiliarch 消息策略已更新");
   } catch (error) { displaySettingsError(error); }
   finally { button.disabled = false; }
 }
@@ -5602,6 +5627,8 @@ async function handleAction(action, button) {
     if (notificationDirectoryCurrent(notificationDirectory) && notificationDirectory.mark === button) await markNotificationPageRead(notificationDirectory);
   }
   if (action === "pair-chiliarch") await pairChiliarch(button);
+  if (action === "toggle-chiliarch-attention") await toggleChiliarchAttention(button, "enabled");
+  if (action === "toggle-chiliarch-auto-reply") await toggleChiliarchAttention(button, "auto_reply");
   if (action === "service") await serviceAction(button.dataset.command);
   if (action === "refresh-service") await refreshService();
   if (action === "reload-extensions") await requestExtensions(true);
